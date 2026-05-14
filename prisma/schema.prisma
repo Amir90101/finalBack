@@ -1,0 +1,206 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  TENANT_ADMIN
+  MANAGER
+  USER
+}
+
+enum AuthTokenType {
+  EMAIL_VERIFY
+  REFRESH
+  PASSWORD_RESET
+}
+
+model Tenant {
+  id         String      @id @default(uuid())
+  name       String
+  slug       String      @unique
+  plan       String      @default("starter")
+
+  users      User[]
+  locations  Location[]
+  categories Category[]
+  products   Product[]
+  suppliers  Supplier[]
+
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+model User {
+  id              String    @id @default(uuid())
+
+  tenantId        String
+  tenant          Tenant    @relation(fields: [tenantId], references: [id])
+
+  email           String
+  passwordHash    String
+
+  firstName       String
+  lastName        String
+
+  role            UserRole @default(USER)
+
+  isVerified      Boolean  @default(true)
+  isActive        Boolean  @default(true)
+
+  lastLoginAt     DateTime?
+
+  authTokens      AuthToken[]
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([tenantId, email])
+}
+
+model AuthToken {
+  id          String          @id @default(uuid())
+
+  userId      String
+  user        User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  type        AuthTokenType
+  token       String          @unique
+
+  expiresAt   DateTime
+  usedAt      DateTime?
+
+  createdAt   DateTime @default(now())
+}
+
+model Location {
+  id         String      @id @default(uuid())
+
+  tenantId   String
+  tenant     Tenant      @relation(fields: [tenantId], references: [id])
+
+  name       String
+  address    String?
+
+  inventory  Inventory[]
+  sales      SalesRecord[]
+
+  createdAt  DateTime @default(now())
+
+  @@unique([tenantId, name])
+}
+
+model Category {
+  id         String      @id @default(uuid())
+
+  tenantId   String
+  tenant     Tenant      @relation(fields: [tenantId], references: [id])
+
+  name       String
+
+  products   Product[]
+
+  createdAt  DateTime @default(now())
+
+  @@unique([tenantId, name])
+}
+
+model Product {
+  id              String      @id @default(uuid())
+
+  tenantId        String
+  tenant          Tenant      @relation(fields: [tenantId], references: [id])
+
+  categoryId      String
+  category        Category    @relation(fields: [categoryId], references: [id])
+
+  sku             String
+  name            String
+
+  costPrice       Float
+  sellingPrice    Float
+
+  reorderPoint    Int
+  reorderQty      Int
+
+  inventory       Inventory[]
+  sales           SalesRecord[]
+  supplierLinks   SupplierProduct[]
+
+  createdAt       DateTime @default(now())
+
+  @@unique([tenantId, sku])
+}
+
+model Inventory {
+  id               String    @id @default(uuid())
+
+  productId        String
+  product          Product   @relation(fields: [productId], references: [id])
+
+  locationId       String
+  location         Location  @relation(fields: [locationId], references: [id])
+
+  quantity         Int
+
+  currentPrice     Float
+
+  lastRestockedAt  DateTime?
+
+  createdAt        DateTime @default(now())
+
+  @@unique([productId, locationId])
+}
+
+model Supplier {
+  id          String    @id
+
+  tenantId    String
+  tenant      Tenant    @relation(fields: [tenantId], references: [id])
+
+  name        String
+  email       String?
+
+  products    SupplierProduct[]
+
+  createdAt   DateTime @default(now())
+}
+
+model SupplierProduct {
+  id          String    @id @default(uuid())
+
+  supplierId  String
+  supplier    Supplier  @relation(fields: [supplierId], references: [id])
+
+  productId   String
+  product     Product   @relation(fields: [productId], references: [id])
+
+  unitCost    Float
+
+  moq         Int
+
+  createdAt   DateTime @default(now())
+
+  @@unique([supplierId, productId])
+}
+
+model SalesRecord {
+  id          String    @id @default(uuid())
+
+  productId   String
+  product     Product   @relation(fields: [productId], references: [id])
+
+  locationId  String
+  location    Location  @relation(fields: [locationId], references: [id])
+
+  quantity    Int
+
+  soldAt      DateTime
+
+  createdAt   DateTime @default(now())
+}

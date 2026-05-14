@@ -1,0 +1,1020 @@
+openapi: 3.0.3
+info:
+  title: LeanStock API
+  description: |
+    Smart Inventory Management for Small Retail Chains.
+    
+    **Authentication:** All protected endpoints require a Bearer JWT in the Authorization header.
+    Obtain tokens via POST /api/auth/login.
+    
+    **Multi-tenancy:** All data is strictly scoped to the authenticated user's tenant.
+    Cross-tenant access is blocked at the middleware level.
+    
+    **Roles:** STAFF < MANAGER < TENANT_ADMIN < SUPER_ADMIN
+  version: 1.0.0
+  contact:
+    name: LeanStock Team
+
+servers:
+  - url: http://localhost:3000
+    description: Local development
+
+tags:
+  - name: Auth
+    description: Registration, login, token management, password reset
+  - name: Products
+    description: Product catalog management
+  - name: Locations
+    description: Store/warehouse location management
+  - name: Inventory
+    description: Stock levels, adjustments, sales, reservations
+  - name: Transfers
+    description: ACID stock transfers between locations
+  - name: Suppliers
+    description: Supplier and pricing management
+  - name: Reorders
+    description: Reorder suggestions and forecasting
+  - name: Users
+    description: User management within a tenant
+  - name: Admin
+    description: Super admin operations
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: false
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              example: UNAUTHORIZED
+            message:
+              type: string
+              example: Invalid credentials
+
+    Pagination:
+      type: object
+      properties:
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        total:
+          type: integer
+        totalPages:
+          type: integer
+
+    Product:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        sku:
+          type: string
+          example: ELEC-001
+        name:
+          type: string
+          example: Wireless Headphones
+        costPrice:
+          type: number
+          example: 5000
+        sellingPrice:
+          type: number
+          example: 9999
+        reorderPoint:
+          type: integer
+          example: 10
+        reorderQty:
+          type: integer
+          example: 50
+        leadTimeDays:
+          type: integer
+          example: 7
+
+    InventoryItem:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        quantity:
+          type: integer
+          example: 42
+        reservedQty:
+          type: integer
+          example: 5
+        currentPrice:
+          type: number
+          example: 8999
+        discountPct:
+          type: number
+          example: 10
+        deadStockDays:
+          type: integer
+          example: 45
+        product:
+          $ref: '#/components/schemas/Product'
+
+    Transfer:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PENDING, IN_TRANSIT, COMPLETED, CANCELLED]
+        from:
+          type: object
+        to:
+          type: object
+        items:
+          type: array
+          items:
+            type: object
+
+paths:
+  # ─── Health ──────────────────────────────────────────────────────────────────
+  /health:
+    get:
+      summary: Health check
+      tags: [Auth]
+      responses:
+        '200':
+          description: Service is healthy
+
+  # ─── Auth ─────────────────────────────────────────────────────────────────────
+  /api/auth/register:
+    post:
+      summary: Register new tenant + admin user
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenantName, tenantSlug, email, password, firstName, lastName]
+              properties:
+                tenantName:
+                  type: string
+                  example: Bazaar Demo Store
+                tenantSlug:
+                  type: string
+                  example: bazaar-demo
+                  description: Lowercase alphanumeric with dashes, unique globally
+                email:
+                  type: string
+                  format: email
+                  example: admin@bazaar.kz
+                password:
+                  type: string
+                  minLength: 8
+                  example: Secure1234!
+                firstName:
+                  type: string
+                  example: Alice
+                lastName:
+                  type: string
+                  example: Admin
+      responses:
+        '201':
+          description: Registered. Verification email sent.
+        '409':
+          description: Slug already taken
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/auth/verify-email:
+    get:
+      summary: Verify email address via token
+      tags: [Auth]
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Email verified
+
+  /api/auth/login:
+    post:
+      summary: Login and get JWT tokens
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, tenantSlug]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: admin@bazaar.kz
+                password:
+                  type: string
+                  example: Secure1234!
+                tenantSlug:
+                  type: string
+                  example: bazaar-demo
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      accessToken:
+                        type: string
+                      refreshToken:
+                        type: string
+                        format: uuid
+                      user:
+                        type: object
+        '401':
+          description: Invalid credentials
+        '403':
+          description: Email not verified
+
+  /api/auth/refresh:
+    post:
+      summary: Rotate refresh token
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken:
+                  type: string
+                  format: uuid
+      responses:
+        '200':
+          description: New token pair issued
+
+  /api/auth/logout:
+    post:
+      summary: Invalidate refresh token
+      tags: [Auth]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken:
+                  type: string
+                  format: uuid
+      responses:
+        '200':
+          description: Logged out
+
+  /api/auth/forgot-password:
+    post:
+      summary: Request password reset email
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, tenantSlug]
+              properties:
+                email:
+                  type: string
+                  format: email
+                tenantSlug:
+                  type: string
+      responses:
+        '200':
+          description: Reset email sent (if account exists)
+
+  /api/auth/reset-password:
+    post:
+      summary: Reset password using email token
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, newPassword]
+              properties:
+                token:
+                  type: string
+                  format: uuid
+                newPassword:
+                  type: string
+                  minLength: 8
+      responses:
+        '200':
+          description: Password reset
+
+  /api/auth/me:
+    get:
+      summary: Get current user profile
+      tags: [Auth]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: User profile
+
+  # ─── Products ─────────────────────────────────────────────────────────────────
+  /api/products:
+    get:
+      summary: List products (paginated)
+      tags: [Products]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: search
+          schema:
+            type: string
+        - in: query
+          name: categoryId
+          schema:
+            type: string
+            format: uuid
+        - in: query
+          name: page
+          schema:
+            type: integer
+            default: 1
+        - in: query
+          name: pageSize
+          schema:
+            type: integer
+            default: 20
+      responses:
+        '200':
+          description: Product list with pagination
+
+    post:
+      summary: Create product (MANAGER+)
+      tags: [Products]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sku, name, costPrice, sellingPrice]
+              properties:
+                sku:
+                  type: string
+                  example: ELEC-001
+                name:
+                  type: string
+                  example: Wireless Headphones
+                costPrice:
+                  type: number
+                  example: 5000
+                sellingPrice:
+                  type: number
+                  example: 9999
+                reorderPoint:
+                  type: integer
+                  example: 10
+                reorderQty:
+                  type: integer
+                  example: 50
+                leadTimeDays:
+                  type: integer
+                  example: 7
+      responses:
+        '201':
+          description: Product created
+        '409':
+          description: SKU already exists
+
+  /api/products/{id}:
+    get:
+      summary: Get product by ID
+      tags: [Products]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Product detail
+
+    patch:
+      summary: Update product (MANAGER+)
+      tags: [Products]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Updated
+
+    delete:
+      summary: Delete product (TENANT_ADMIN)
+      tags: [Products]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Deleted
+
+  # ─── Locations ────────────────────────────────────────────────────────────────
+  /api/locations:
+    get:
+      summary: List locations (paginated)
+      tags: [Locations]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Location list
+    post:
+      summary: Create location (TENANT_ADMIN)
+      tags: [Locations]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  example: Main Store - Downtown
+                address:
+                  type: string
+      responses:
+        '201':
+          description: Created
+
+  /api/locations/{id}:
+    get:
+      summary: Get location
+      tags: [Locations]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Location
+    patch:
+      summary: Update location
+      tags: [Locations]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated
+    delete:
+      summary: Deactivate location
+      tags: [Locations]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deactivated
+
+  # ─── Inventory ────────────────────────────────────────────────────────────────
+  /api/inventory:
+    get:
+      summary: List inventory (paginated, filterable)
+      tags: [Inventory]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: locationId
+          schema:
+            type: string
+        - in: query
+          name: productId
+          schema:
+            type: string
+        - in: query
+          name: page
+          schema:
+            type: integer
+        - in: query
+          name: pageSize
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Inventory list
+
+  /api/inventory/adjust:
+    post:
+      summary: Adjust stock quantity (MANAGER+)
+      tags: [Inventory]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [locationId, productId, quantity]
+              properties:
+                locationId:
+                  type: string
+                  format: uuid
+                productId:
+                  type: string
+                  format: uuid
+                quantity:
+                  type: integer
+                  description: Positive to add, negative to subtract
+                  example: 50
+                reason:
+                  type: string
+                  example: Restocked from supplier
+      responses:
+        '200':
+          description: Inventory adjusted
+
+  /api/inventory/sale:
+    post:
+      summary: Record a sale (decrements stock)
+      tags: [Inventory]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [locationId, productId, quantity]
+              properties:
+                locationId:
+                  type: string
+                  format: uuid
+                productId:
+                  type: string
+                  format: uuid
+                quantity:
+                  type: integer
+                  minimum: 1
+      responses:
+        '200':
+          description: Sale recorded
+
+  /api/inventory/reserve:
+    post:
+      summary: Reserve stock via Redis lock
+      tags: [Inventory]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [productId, locationId, quantity, sessionId]
+              properties:
+                productId:
+                  type: string
+                  format: uuid
+                locationId:
+                  type: string
+                  format: uuid
+                quantity:
+                  type: integer
+                sessionId:
+                  type: string
+                  example: checkout-abc123
+      responses:
+        '200':
+          description: Stock reserved for 15 minutes
+
+  /api/inventory/reserve/confirm:
+    post:
+      summary: Confirm reservation (purchase complete)
+      tags: [Inventory]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId]
+              properties:
+                sessionId:
+                  type: string
+      responses:
+        '200':
+          description: Reservation confirmed
+
+  /api/inventory/reserve/release:
+    post:
+      summary: Release reservation (cart abandoned)
+      tags: [Inventory]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId]
+              properties:
+                sessionId:
+                  type: string
+      responses:
+        '200':
+          description: Reservation released
+
+  /api/inventory/forecast/{productId}:
+    get:
+      summary: Get demand forecast for a product
+      tags: [Inventory]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: productId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Forecast data
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      avgDailySales:
+                        type: number
+                        example: 3.5
+                      daysUntilStockout:
+                        type: integer
+                        example: 12
+                      shouldReorderNow:
+                        type: boolean
+
+  # ─── Transfers ────────────────────────────────────────────────────────────────
+  /api/transfers:
+    get:
+      summary: List transfers (paginated)
+      tags: [Transfers]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Transfer list
+    post:
+      summary: Create stock transfer (MANAGER+)
+      tags: [Transfers]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fromId, toId, items]
+              properties:
+                fromId:
+                  type: string
+                  format: uuid
+                toId:
+                  type: string
+                  format: uuid
+                notes:
+                  type: string
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [productId, quantity]
+                    properties:
+                      productId:
+                        type: string
+                        format: uuid
+                      quantity:
+                        type: integer
+                        minimum: 1
+      responses:
+        '201':
+          description: Transfer created (stock deducted from source)
+
+  /api/transfers/{id}/complete:
+    patch:
+      summary: Complete transfer (adds to destination)
+      tags: [Transfers]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Transfer completed
+
+  /api/transfers/{id}/cancel:
+    patch:
+      summary: Cancel transfer (restores source stock)
+      tags: [Transfers]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Transfer cancelled
+
+  # ─── Suppliers ────────────────────────────────────────────────────────────────
+  /api/suppliers:
+    get:
+      summary: List suppliers
+      tags: [Suppliers]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Supplier list
+    post:
+      summary: Create supplier
+      tags: [Suppliers]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+                  format: email
+                phone:
+                  type: string
+      responses:
+        '201':
+          description: Supplier created
+
+  /api/suppliers/{id}/products:
+    post:
+      summary: Link product to supplier with pricing
+      tags: [Suppliers]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [productId, unitCost]
+              properties:
+                productId:
+                  type: string
+                  format: uuid
+                unitCost:
+                  type: number
+                moq:
+                  type: integer
+                  default: 1
+      responses:
+        '200':
+          description: Supplier product linked
+
+  # ─── Reorders ────────────────────────────────────────────────────────────────
+  /api/reorders:
+    get:
+      summary: List reorder suggestions
+      tags: [Reorders]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [SUGGESTED, APPROVED, ORDERED, RECEIVED, CANCELLED]
+      responses:
+        '200':
+          description: Suggestion list
+
+  /api/reorders/{id}/approve:
+    patch:
+      summary: Approve reorder suggestion
+      tags: [Reorders]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Approved
+
+  /api/reorders/{id}/order:
+    patch:
+      summary: Mark reorder as ordered
+      tags: [Reorders]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Ordered
+
+  # ─── Users ───────────────────────────────────────────────────────────────────
+  /api/users:
+    get:
+      summary: List tenant users (TENANT_ADMIN)
+      tags: [Users]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: User list
+
+  /api/users/invite:
+    post:
+      summary: Invite user to tenant (TENANT_ADMIN)
+      tags: [Users]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, firstName, lastName, role]
+              properties:
+                email:
+                  type: string
+                  format: email
+                firstName:
+                  type: string
+                lastName:
+                  type: string
+                role:
+                  type: string
+                  enum: [MANAGER, STAFF]
+      responses:
+        '201':
+          description: Invitation sent
+
+  /api/users/{id}:
+    patch:
+      summary: Update user role/status (TENANT_ADMIN)
+      tags: [Users]
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated
+
+  # ─── Admin ────────────────────────────────────────────────────────────────────
+  /api/admin/tenants:
+    get:
+      summary: List all tenants (SUPER_ADMIN)
+      tags: [Admin]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: All tenants
+
+  /api/admin/audit-logs:
+    get:
+      summary: View global audit log (SUPER_ADMIN)
+      tags: [Admin]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Audit logs
+
+  /api/admin/queue-stats:
+    get:
+      summary: View BullMQ queue stats (SUPER_ADMIN)
+      tags: [Admin]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Queue statistics
