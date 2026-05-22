@@ -1,107 +1,318 @@
 // src/routes/auth.routes.js
+
 const express = require('express');
+
 const router = express.Router();
+
+const prisma = require('../utils/prisma');
+
 const authService = require('../services/auth.service');
+
 const { validate } = require('../middleware/validate');
-const { authenticate } = require('../middleware/auth');
-const { authLimiter, sensitiveEndpointLimiter } = require('../middleware/rateLimiter');
+
+const {
+  authenticate,
+} = require('../middleware/auth');
+
+const {
+  authLimiter,
+  sensitiveEndpointLimiter,
+} = require('../middleware/rateLimiter');
+
 const v = require('../validators');
-const { ok, created, error } = require('../utils/response');
+
+const {
+  ok,
+  created,
+  error,
+} = require('../utils/response');
 
 /**
- * @route  POST /api/auth/register
- * @desc   Register new tenant + admin user; sends verification email
+ * REGISTER
+ * Creates tenant + admin user
+ * Sends verification email
  */
-router.post('/register', authLimiter, validate(v.registerSchema), async (req, res, next) => {
-  try {
-    const result = await authService.register(req.body);
-    return created(res, { message: 'Registration successful. Check your email to verify your account.', ...result });
-  } catch (err) { next(err); }
-});
+router.post(
+  '/register',
+
+  authLimiter,
+
+  validate(v.registerSchema),
+
+  async (req, res, next) => {
+    try {
+      const { organizationPassword } = req.body;
+      if (organizationPassword !== undefined && organizationPassword !== 'admin1234') {
+        return error(res, 'UNAUTHORIZED', 'Invalid organization password');
+      }
+
+      const result = await authService.register(req.body);
+
+      return created(res, {
+        message: 'Registration successful. Please verify your email.',
+        ...result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 /**
- * @route  GET /api/auth/verify-email
- * @desc   Verify email via token from email link
+ * REGISTER USER
+ * Joins an existing tenant as a regular user
+ * Sends verification email
  */
-router.get('/verify-email', async (req, res, next) => {
-  try {
-    const { token } = req.query;
-    if (!token) return error(res, 'BAD_REQUEST', 'Token required');
-    await authService.verifyEmail(token);
-    return ok(res, { message: 'Email verified successfully. You may now log in.' });
-  } catch (err) { next(err); }
-});
+router.post(
+  '/register-user',
+
+  authLimiter,
+
+  validate(v.registerUserSchema),
+
+  async (req, res, next) => {
+    try {
+      const result = await authService.registerUser(req.body);
+
+      return created(res, {
+        message: 'Registration successful. Please verify your email.',
+        ...result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 /**
- * @route  POST /api/auth/login
- * @desc   Login and receive access + refresh tokens
+ * VERIFY EMAIL
  */
-router.post('/login', authLimiter, validate(v.loginSchema), async (req, res, next) => {
-  try {
-    const result = await authService.login(req.body);
-    return ok(res, result);
-  } catch (err) { next(err); }
-});
+router.get(
+  '/verify-email',
+
+  async (req, res, next) => {
+    try {
+      const { token } = req.query;
+
+      if (!token) {
+        return error(
+          res,
+          'BAD_REQUEST',
+          'Verification token required'
+        );
+      }
+
+      await authService.verifyEmail(token);
+
+      return ok(res, {
+        message:
+          'Email verified successfully. You can now log in.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 /**
- * @route  POST /api/auth/refresh
- * @desc   Rotate refresh token and get new access token
+ * LOGIN
  */
-router.post('/refresh', authLimiter, validate(v.refreshSchema), async (req, res, next) => {
-  try {
-    const result = await authService.refresh(req.body.refreshToken);
-    return ok(res, result);
-  } catch (err) { next(err); }
-});
+router.post(
+  '/login',
+
+  authLimiter,
+
+  validate(v.loginSchema),
+
+  async (req, res, next) => {
+    try {
+      const result =
+        await authService.login(req.body);
+
+      return ok(res, result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 /**
- * @route  POST /api/auth/logout
- * @desc   Invalidate refresh token
+ * REFRESH TOKEN
  */
-router.post('/logout', authenticate, validate(v.refreshSchema), async (req, res, next) => {
-  try {
-    await authService.logout(req.body.refreshToken);
-    return ok(res, { message: 'Logged out successfully' });
-  } catch (err) { next(err); }
-});
+router.post(
+  '/refresh',
+
+  authLimiter,
+
+  validate(v.refreshSchema),
+
+  async (req, res, next) => {
+    try {
+      const result =
+        await authService.refresh(
+          req.body.refreshToken
+        );
+
+      return ok(res, result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 /**
- * @route  POST /api/auth/forgot-password
- * @desc   Request password reset email
+ * LOGOUT
  */
-router.post('/forgot-password', sensitiveEndpointLimiter, validate(v.forgotPasswordSchema), async (req, res, next) => {
-  try {
-    await authService.requestPasswordReset(req.body);
-    // Always return 200 to prevent email enumeration
-    return ok(res, { message: 'If that account exists, a reset email has been sent.' });
-  } catch (err) { next(err); }
-});
+router.post(
+  '/logout',
+
+  authenticate,
+
+  validate(v.refreshSchema),
+
+  async (req, res, next) => {
+    try {
+      await authService.logout(
+        req.body.refreshToken
+      );
+
+      return ok(res, {
+        message: 'Logged out successfully',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 /**
- * @route  POST /api/auth/reset-password
- * @desc   Reset password using token from email
+ * FORGOT PASSWORD
  */
-router.post('/reset-password', sensitiveEndpointLimiter, validate(v.resetPasswordSchema), async (req, res, next) => {
-  try {
-    await authService.resetPassword(req.body);
-    return ok(res, { message: 'Password reset successfully. Please log in.' });
-  } catch (err) { next(err); }
-});
+router.post(
+  '/forgot-password',
+
+  sensitiveEndpointLimiter,
+
+  validate(v.forgotPasswordSchema),
+
+  async (req, res, next) => {
+    try {
+      await authService.requestPasswordReset(
+        req.body
+      );
+
+      return ok(res, {
+        message:
+          'If the account exists, a reset email has been sent.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 /**
- * @route  GET /api/auth/me
- * @desc   Get current authenticated user profile
+ * RESET PASSWORD
  */
-router.get('/me', authenticate, async (req, res, next) => {
-  try {
-    const prisma = require('../utils/prisma');
-    const user = await prisma.user.findUnique({
-      where: { id: req.user.id },
-      select: { id: true, email: true, firstName: true, lastName: true, role: true, isVerified: true, lastLoginAt: true, tenantId: true },
-    });
-    if (!user) return error(res, 'NOT_FOUND', 'User not found');
-    return ok(res, user);
-  } catch (err) { next(err); }
-});
+router.get(
+  '/reset-password',
+  async (req, res, next) => {
+    try {
+      const { token } = req.query;
+
+      if (!token) {
+        return res.status(400).json({
+          success: false,
+          error: {
+            code: 'BAD_REQUEST',
+            message: 'Token required',
+          },
+        });
+      }
+
+      // Редирект на фронтенд-страницу смены пароля
+      const frontendUrl =
+        (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
+
+      return res.redirect(`${frontendUrl}/reset-password?token=${token}`);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/reset-password',
+
+  sensitiveEndpointLimiter,
+
+  validate(v.resetPasswordSchema),
+
+  async (req, res, next) => {
+    try {
+      await authService.resetPassword(
+        req.body
+      );
+
+      return ok(res, {
+        message:
+          'Password reset successfully.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/**
+ * CURRENT USER
+ */
+router.get(
+  '/me',
+
+  authenticate,
+
+  async (req, res, next) => {
+    try {
+      const user =
+        await prisma.user.findUnique({
+          where: {
+            id: req.user.id,
+          },
+
+          select: {
+            id: true,
+            tenantId: true,
+
+            email: true,
+
+            firstName: true,
+            lastName: true,
+
+            role: true,
+
+            isVerified: true,
+            isActive: true,
+
+            lastLoginAt: true,
+
+            createdAt: true,
+          },
+        });
+
+      if (!user) {
+        return error(
+          res,
+          'NOT_FOUND',
+          'User not found'
+        );
+      }
+
+      return ok(res, user);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 module.exports = router;

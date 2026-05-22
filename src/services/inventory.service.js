@@ -1,333 +1,333 @@
-// src/services/inventory.service.js
 const prisma = require('../utils/prisma');
-const { getRedis } = require('../utils/redis');
-const { dispatchEmail } = require('./queue.service');
-const { reorderAlertEmailHtml } = require('./email.service');
-const logger = require('../utils/logger');
 
-const RESERVATION_TTL = 15 * 60; // 15 minutes in seconds
+const getInventory = async (tenantId, query = {}) => {
+  const page = Number(query.page || 1);
+  const pageSize = Number(query.pageSize || 20);
 
-// ─── Inventory Queries ────────────────────────────────────────────────────────
+  const skip = (page - 1) * pageSize;
 
-async function getInventory(tenantId, { locationId, productId, page = 1, pageSize = 20 }) {
   const where = {
-    product: { tenantId },
-    ...(locationId && { locationId }),
-    ...(productId && { productId }),
+    product: {
+      tenantId,
+    },
+
+    ...(query.locationId && {
+      locationId: query.locationId,
+    }),
+
+    ...(query.productId && {
+      productId: query.productId,
+    }),
   };
+
   const [items, total] = await prisma.$transaction([
     prisma.inventory.findMany({
       where,
-      include: { product: true, location: true },
-      skip: (page - 1) * pageSize,
+
+      include: {
+        product: true,
+        location: true,
+      },
+
+      skip,
       take: pageSize,
-      orderBy: { updatedAt: 'desc' },
+
+      orderBy: {
+        createdAt: 'desc',
+      },
     }),
-    prisma.inventory.count({ where }),
-  ]);
-  return { items, total };
-}
 
-// ─── Adjust Stock (manual restock / correction) ───────────────────────────────
-
-async function adjustInventory(tenantId, { locationId, productId, quantity, reason }) {
-  // Verify location and product belong to tenant
-  const [location, product] = await Promise.all([
-    prisma.location.findFirst({ where: { id: locationId, tenantId } }),
-    prisma.product.findFirst({ where: { id: productId, tenantId } }),
-  ]);
-  if (!location) throw { code: 'NOT_FOUND', message: 'Location not found' };
-  if (!product) throw { code: 'NOT_FOUND', message: 'Product not found' };
-
-  const inv = await prisma.inventory.upsert({
-    where: { productId_locationId: { productId, locationId } },
-    create: {
-      productId, locationId,
-      quantity: Math.max(0, quantity),
-      currentPrice: product.sellingPrice,
-      ...(quantity > 0 && { lastRestockedAt: new Date() }),
-    },
-    update: {
-      quantity: { increment: quantity },
-      ...(quantity > 0 && { lastRestockedAt: new Date(), deadStockDays: 0, discountPct: 0 }),
-    },
-  });
-
-  logger.info(`Inventory adjusted: product=${productId} location=${locationId} qty=${quantity} reason=${reason}`);
-  return inv;
-}
-
-// ─── Record Sale (decrements stock + sales history) ───────────────────────────
-
-async function recordSale(tenantId, { locationId, productId, quantity }) {
-  const inv = await prisma.inventory.findFirst({
-    where: { productId, locationId, product: { tenantId } },
-  });
-  if (!inv) throw { code: 'NOT_FOUND', message: 'Inventory record not found' };
-  if (inv.quantity < quantity) throw { code: 'BAD_REQUEST', message: `Insufficient stock. Available: ${inv.quantity}` };
-
-  const [updatedInv] = await prisma.$transaction([
-    prisma.inventory.update({
-      where: { productId_locationId: { productId, locationId } },
-      data: { quantity: { decrement: quantity }, lastSoldAt: new Date() },
+    prisma.inventory.count({
+      where,
     }),
-    prisma.salesRecord.create({ data: { productId, locationId, quantity } }),
   ]);
 
-  // Check if reorder point breached
-  await checkAndSuggestReorder(tenantId, productId, updatedInv.quantity);
+  return {
+    items,
+    pagination: {
+      total,
+      page,
+      pageSize,
+      totalPages: Math.ceil(total / pageSize),
+    },
+  };
+};
 
-  return updatedInv;
-}
+const getInventoryItem = async (tenantId, id) => {
+  const item = await prisma.inventory.findFirst({
+    where: {
+      id,
 
-// ─── Redis Reservation System ─────────────────────────────────────────────────
+      product: {
+        tenantId,
+      },
+    },
 
-async function reserveStock(tenantId, { productId, locationId, quantity, sessionId }) {
-  const redis = getRedis();
-  const key = `reservation:${tenantId}:${productId}:${locationId}`;
-
-  // Check available stock
-  const inv = await prisma.inventory.findFirst({
-    where: { productId, locationId, product: { tenantId } },
+    include: {
+      product: true,
+      location: true,
+    },
   });
-  if (!inv) throw { code: 'NOT_FOUND', message: 'Inventory not found' };
 
-  // Use Redis atomic INCRBY to track total reserved
-  const currentReserved = parseInt(await redis.get(key) || '0');
-  const availableForReserve = inv.quantity - currentReserved;
-
-  if (availableForReserve < quantity) {
-    throw { code: 'CONFLICT', message: `Only ${availableForReserve} units available for reservation` };
+  if (!item) {
+    throw {
+      code: 'NOT_FOUND',
+      message: 'Inventory item not found',
+    };
   }
 
-  // Store reservation details
-  const reservationKey = `reservation:session:${sessionId}`;
-  await redis.multi()
-    .incrby(key, quantity)
-    .expire(key, RESERVATION_TTL)
-    .setex(reservationKey, RESERVATION_TTL, JSON.stringify({ productId, locationId, quantity, tenantId }))
-    .exec();
+  return item;
+};
 
-  return { reserved: quantity, expiresInSeconds: RESERVATION_TTL };
-}
+const createInventory = async (tenantId, data) => {
+  const product = await prisma.product.findFirst({
+    where: {
+      id: data.productId,
+      tenantId,
+    },
+  });
 
-async function releaseReservation(sessionId) {
-  const redis = getRedis();
-  const reservationKey = `reservation:session:${sessionId}`;
-  const raw = await redis.get(reservationKey);
-  if (!raw) return; // Already expired
+  if (!product) {
+    throw {
+      code: 'NOT_FOUND',
+      message: 'Product not found',
+    };
+  }
 
-  const { productId, locationId, quantity, tenantId } = JSON.parse(raw);
-  const key = `reservation:${tenantId}:${productId}:${locationId}`;
-  await redis.multi()
-    .decrby(key, quantity)
-    .del(reservationKey)
-    .exec();
-}
+  const location = await prisma.location.findFirst({
+    where: {
+      id: data.locationId,
+      tenantId,
+    },
+  });
 
-async function confirmReservation(sessionId) {
-  const redis = getRedis();
-  const reservationKey = `reservation:session:${sessionId}`;
-  const raw = await redis.get(reservationKey);
-  if (!raw) throw { code: 'NOT_FOUND', message: 'Reservation not found or expired' };
+  if (!location) {
+    throw {
+      code: 'NOT_FOUND',
+      message: 'Location not found',
+    };
+  }
 
-  const { productId, locationId, quantity, tenantId } = JSON.parse(raw);
+  const exists = await prisma.inventory.findFirst({
+    where: {
+      productId: data.productId,
+      locationId: data.locationId,
+    },
+  });
 
-  // Deduct from actual inventory + remove reservation
-  await recordSale(tenantId, { productId, locationId, quantity });
-  await releaseReservation(sessionId);
-  return { confirmed: true };
-}
+  if (exists) {
+    throw {
+      code: 'BAD_REQUEST',
+      message: 'Inventory already exists for this product and location',
+    };
+  }
 
-// ─── ACID Stock Transfer ──────────────────────────────────────────────────────
+  return prisma.inventory.create({
+    data: {
+      productId: data.productId,
+      locationId: data.locationId,
+      quantity: Number(data.quantity || 0),
+      currentPrice: Number(data.currentPrice || 0),
+      lastRestockedAt: new Date(),
+    },
 
-async function createTransfer(tenantId, userId, { fromId, toId, notes, items }) {
-  // Validate both locations belong to tenant
-  const [from, to] = await Promise.all([
+    include: {
+      product: true,
+      location: true,
+    },
+  });
+};
+
+const updateInventory = async (tenantId, id, data) => {
+  const existing = await prisma.inventory.findFirst({
+    where: {
+      id,
+
+      product: {
+        tenantId,
+      },
+    },
+  });
+
+  if (!existing) {
+    throw {
+      code: 'NOT_FOUND',
+      message: 'Inventory item not found',
+    };
+  }
+
+  return prisma.inventory.update({
+    where: {
+      id,
+    },
+
+    data: {
+      ...(data.quantity !== undefined && {
+        quantity: Number(data.quantity),
+      }),
+
+      ...(data.currentPrice !== undefined && {
+        currentPrice: Number(data.currentPrice),
+      }),
+
+      ...(data.lastRestockedAt && {
+        lastRestockedAt: new Date(data.lastRestockedAt),
+      }),
+    },
+
+    include: {
+      product: true,
+      location: true,
+    },
+  });
+};
+
+const deleteInventory = async (tenantId, id) => {
+  const existing = await prisma.inventory.findFirst({
+    where: {
+      id,
+
+      product: {
+        tenantId,
+      },
+    },
+  });
+
+  if (!existing) {
+    throw {
+      code: 'NOT_FOUND',
+      message: 'Inventory item not found',
+    };
+  }
+
+  await prisma.inventory.delete({
+    where: {
+      id,
+    },
+  });
+
+  return {
+    success: true,
+  };
+};
+
+/**
+ * Create a stock transfer (deducts from source immediately, sets status PENDING)
+ */
+const createTransfer = async (tenantId, userId, data) => {
+  const { fromId, toId, notes, items } = data;
+
+  // Verify both locations belong to tenant
+  const [fromLoc, toLoc] = await Promise.all([
     prisma.location.findFirst({ where: { id: fromId, tenantId } }),
     prisma.location.findFirst({ where: { id: toId, tenantId } }),
   ]);
-  if (!from) throw { code: 'NOT_FOUND', message: 'Source location not found' };
-  if (!to) throw { code: 'NOT_FOUND', message: 'Destination location not found' };
-  if (fromId === toId) throw { code: 'BAD_REQUEST', message: 'Source and destination cannot be the same' };
+  if (!fromLoc) throw { code: 'NOT_FOUND', message: 'Source location not found' };
+  if (!toLoc) throw { code: 'NOT_FOUND', message: 'Destination location not found' };
 
-  // Validate sufficient stock for all items
-  for (const item of items) {
-    const inv = await prisma.inventory.findFirst({
-      where: { productId: item.productId, locationId: fromId, product: { tenantId } },
-    });
-    if (!inv || inv.quantity < item.quantity) {
-      const prod = await prisma.product.findUnique({ where: { id: item.productId } });
-      throw { code: 'BAD_REQUEST', message: `Insufficient stock for ${prod?.name || item.productId}. Available: ${inv?.quantity || 0}` };
-    }
-  }
-
-  // ACID transaction: create transfer record + deduct source stock
-  const transfer = await prisma.$transaction(async (tx) => {
-    const t = await tx.stockTransfer.create({
-      data: {
-        fromId, toId, createdById: userId, notes,
-        status: 'PENDING',
-        items: { create: items },
-      },
-      include: { items: true, from: true, to: true },
-    });
-
-    // Deduct from source immediately (items are "in transit")
+  return prisma.$transaction(async (tx) => {
+    // Check and deduct stock from source for each item
     for (const item of items) {
+      const inv = await tx.inventory.findUnique({
+        where: { productId_locationId: { productId: item.productId, locationId: fromId } },
+      });
+      if (!inv) throw { code: 'NOT_FOUND', message: `No inventory for product ${item.productId} at source location` };
+      if (inv.quantity < item.quantity) throw { code: 'BAD_REQUEST', message: `Insufficient stock for product ${item.productId}` };
+
       await tx.inventory.update({
         where: { productId_locationId: { productId: item.productId, locationId: fromId } },
         data: { quantity: { decrement: item.quantity } },
       });
     }
-    return t;
+
+    // Create transfer record
+    const transfer = await tx.stockTransfer.create({
+      data: {
+        from: { connect: { id: fromId } },
+        to: { connect: { id: toId } },
+        createdBy: { connect: { id: userId } },
+        status: 'PENDING',
+        notes,
+        items: {
+          create: items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+        },
+      },
+      include: {
+        from: true,
+        to: true,
+        items: { include: { product: true } },
+        createdBy: { select: { firstName: true, lastName: true } },
+      },
+    });
+
+    return transfer;
   });
+};
 
-  return transfer;
-}
-
-async function completeTransfer(tenantId, transferId, approverId) {
+/**
+ * Complete a transfer (adds stock to destination)
+ */
+const completeTransfer = async (tenantId, transferId, userId) => {
   const transfer = await prisma.stockTransfer.findFirst({
-    where: { id: transferId, from: { tenantId }, status: 'PENDING' },
-    include: { items: { include: { product: true } }, from: true, to: true },
+    where: { id: transferId, from: { tenantId } },
+    include: { items: true },
   });
-  if (!transfer) throw { code: 'NOT_FOUND', message: 'Transfer not found or already processed' };
+  if (!transfer) throw { code: 'NOT_FOUND', message: 'Transfer not found' };
+  if (transfer.status !== 'PENDING') throw { code: 'BAD_REQUEST', message: `Cannot complete a transfer with status: ${transfer.status}` };
 
-  // ACID: add to destination + update status
-  await prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async (tx) => {
+    // Add stock to destination
     for (const item of transfer.items) {
       await tx.inventory.upsert({
         where: { productId_locationId: { productId: item.productId, locationId: transfer.toId } },
-        create: {
-          productId: item.productId,
-          locationId: transfer.toId,
-          quantity: item.quantity,
-          currentPrice: item.product.sellingPrice,
-          lastRestockedAt: new Date(),
-        },
         update: { quantity: { increment: item.quantity }, lastRestockedAt: new Date() },
+        create: { productId: item.productId, locationId: transfer.toId, quantity: item.quantity, currentPrice: 0, lastRestockedAt: new Date() },
       });
     }
-    await tx.stockTransfer.update({
+
+    return tx.stockTransfer.update({
       where: { id: transferId },
-      data: { status: 'COMPLETED', approvedById: approverId, completedAt: new Date() },
+      data: { status: 'COMPLETED' },
+      include: { from: true, to: true, items: { include: { product: true } } },
     });
   });
+};
 
-  // Dispatch email notification (async — non-blocking)
-  const approver = await prisma.user.findUnique({ where: { id: approverId } });
-  const { transferCompletedEmailHtml } = require('./email.service');
-  await dispatchEmail('transfer-completed', {
-    to: approver.email,
-    subject: `Transfer #${transferId.slice(0, 8)} Completed`,
-    html: transferCompletedEmailHtml(approver, transfer),
-  });
-
-  return { message: 'Transfer completed successfully' };
-}
-
-async function cancelTransfer(tenantId, transferId) {
+/**
+ * Cancel a transfer (restores stock to source)
+ */
+const cancelTransfer = async (tenantId, transferId) => {
   const transfer = await prisma.stockTransfer.findFirst({
-    where: { id: transferId, from: { tenantId }, status: 'PENDING' },
+    where: { id: transferId, from: { tenantId } },
     include: { items: true },
   });
-  if (!transfer) throw { code: 'NOT_FOUND', message: 'Transfer not found or not cancellable' };
+  if (!transfer) throw { code: 'NOT_FOUND', message: 'Transfer not found' };
+  if (transfer.status !== 'PENDING') throw { code: 'BAD_REQUEST', message: `Cannot cancel a transfer with status: ${transfer.status}` };
 
-  // ACID: restore source stock + cancel
-  await prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async (tx) => {
+    // Restore stock to source
     for (const item of transfer.items) {
       await tx.inventory.update({
         where: { productId_locationId: { productId: item.productId, locationId: transfer.fromId } },
         data: { quantity: { increment: item.quantity } },
       });
     }
-    await tx.stockTransfer.update({ where: { id: transferId }, data: { status: 'CANCELLED' } });
-  });
 
-  return { message: 'Transfer cancelled and stock restored' };
-}
-
-// ─── Reorder Suggestion ───────────────────────────────────────────────────────
-
-async function checkAndSuggestReorder(tenantId, productId, currentQty) {
-  const product = await prisma.product.findUnique({
-    where: { id: productId },
-    include: { supplierProducts: { include: { supplier: true } } },
-  });
-  if (!product || currentQty > product.reorderPoint) return;
-
-  // Check if active suggestion already exists
-  const existing = await prisma.reorderSuggestion.findFirst({
-    where: { productId, status: { in: ['SUGGESTED', 'APPROVED', 'ORDERED'] } },
-  });
-  if (existing) return;
-
-  // Compute forecasted demand (7-day moving average)
-  const forecast = await computeMovingAverage(productId, 30);
-
-  const suggestion = await prisma.reorderSuggestion.create({
-    data: {
-      productId,
-      supplierId: product.supplierProducts[0]?.supplierId || null,
-      suggestedQty: product.reorderQty,
-      forecastedDemand: forecast,
-      status: 'SUGGESTED',
-    },
-    include: { product: true },
-  });
-
-  // Email tenant admins
-  const admins = await prisma.user.findMany({
-    where: { tenantId, role: { in: ['TENANT_ADMIN', 'MANAGER'] }, isActive: true },
-    take: 3,
-  });
-  for (const admin of admins) {
-    await dispatchEmail('reorder-alert', {
-      to: admin.email,
-      subject: `⚠️ Reorder Alert: ${product.name} is low`,
-      html: reorderAlertEmailHtml(admin, [suggestion]),
+    return tx.stockTransfer.update({
+      where: { id: transferId },
+      data: { status: 'CANCELLED' },
+      include: { from: true, to: true, items: { include: { product: true } } },
     });
-  }
-}
-
-// ─── Forecasting: Simple Moving Average ──────────────────────────────────────
-
-async function computeMovingAverage(productId, days = 30) {
-  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-  const result = await prisma.salesRecord.aggregate({
-    where: { productId, soldAt: { gte: since } },
-    _sum: { quantity: true },
   });
-  const totalSold = result._sum.quantity || 0;
-  return Math.round((totalSold / days) * 100) / 100; // units/day
-}
-
-async function getForecast(tenantId, productId) {
-  const product = await prisma.product.findFirst({ where: { id: productId, tenantId } });
-  if (!product) throw { code: 'NOT_FOUND', message: 'Product not found' };
-
-  const avgPerDay = await computeMovingAverage(productId, 30);
-  const daysUntilStockout = avgPerDay > 0
-    ? Math.floor((await prisma.inventory.aggregate({
-        where: { productId },
-        _sum: { quantity: true },
-      }))._sum.quantity / avgPerDay)
-    : null;
-
-  return {
-    productId,
-    avgDailySales: avgPerDay,
-    recommendedReorderQty: product.reorderQty,
-    reorderPoint: product.reorderPoint,
-    leadTimeDays: product.leadTimeDays,
-    daysUntilStockout,
-    shouldReorderNow: daysUntilStockout !== null && daysUntilStockout <= product.leadTimeDays,
-  };
-}
+};
 
 module.exports = {
-  getInventory, adjustInventory, recordSale,
-  reserveStock, releaseReservation, confirmReservation,
-  createTransfer, completeTransfer, cancelTransfer,
-  getForecast, computeMovingAverage,
+  getInventory,
+  getInventoryItem,
+  createInventory,
+  updateInventory,
+  deleteInventory,
+  createTransfer,
+  completeTransfer,
+  cancelTransfer,
 };

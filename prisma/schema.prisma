@@ -14,10 +14,30 @@ enum UserRole {
   USER
 }
 
+enum TransferStatus {
+  PENDING
+  COMPLETED
+  CANCELLED
+}
+
+enum ReorderStatus {
+  SUGGESTED
+  APPROVED
+  ORDERED
+  CANCELLED
+}
+
 enum AuthTokenType {
   EMAIL_VERIFY
   REFRESH
   PASSWORD_RESET
+}
+
+enum LocationType {
+  WAREHOUSE
+  STORE
+  OUTLET
+  VIRTUAL
 }
 
 model Tenant {
@@ -36,6 +56,7 @@ model Tenant {
   updatedAt  DateTime @updatedAt
 }
 
+
 model User {
   id              String    @id @default(uuid())
 
@@ -50,12 +71,14 @@ model User {
 
   role            UserRole @default(USER)
 
-  isVerified      Boolean  @default(true)
+  isVerified      Boolean @default(false)
   isActive        Boolean  @default(true)
 
   lastLoginAt     DateTime?
 
-  authTokens      AuthToken[]
+  authTokens       AuthToken[]
+  createdTransfers StockTransfer[]
+  auditLogs        AuditLog[]
 
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
@@ -86,9 +109,13 @@ model Location {
 
   name       String
   address    String?
+  type       LocationType @default(WAREHOUSE)
+  isActive   Boolean      @default(true)
 
   inventory  Inventory[]
   sales      SalesRecord[]
+  transfersFrom StockTransfer[] @relation("TransferFrom")
+  transfersTo   StockTransfer[] @relation("TransferTo")
 
   createdAt  DateTime @default(now())
 
@@ -121,6 +148,7 @@ model Product {
 
   sku             String
   name            String
+  imageUrl        String?
 
   costPrice       Float
   sellingPrice    Float
@@ -128,9 +156,11 @@ model Product {
   reorderPoint    Int
   reorderQty      Int
 
-  inventory       Inventory[]
-  sales           SalesRecord[]
-  supplierLinks   SupplierProduct[]
+  inventory          Inventory[]
+  sales              SalesRecord[]
+  supplierLinks      SupplierProduct[]
+  reorderSuggestions ReorderSuggestion[]
+  transferItems      TransferItem[]
 
   createdAt       DateTime @default(now())
 
@@ -158,15 +188,17 @@ model Inventory {
 }
 
 model Supplier {
-  id          String    @id
+  id          String    @id @default(uuid())
 
   tenantId    String
   tenant      Tenant    @relation(fields: [tenantId], references: [id])
 
   name        String
   email       String?
+  phone       String?
 
   products    SupplierProduct[]
+  reorderSuggestions ReorderSuggestion[]
 
   createdAt   DateTime @default(now())
 }
@@ -200,7 +232,69 @@ model SalesRecord {
 
   quantity    Int
 
-  soldAt      DateTime
+  soldAt      DateTime  @default(now())
 
-  createdAt   DateTime @default(now())
+  createdAt   DateTime  @default(now())
+}
+
+model StockTransfer {
+  id           String         @id @default(uuid())
+
+  fromId       String
+  from         Location       @relation("TransferFrom", fields: [fromId], references: [id])
+
+  toId         String
+  to           Location       @relation("TransferTo", fields: [toId], references: [id])
+
+  createdById  String
+  createdBy    User           @relation(fields: [createdById], references: [id])
+
+  status       TransferStatus @default(PENDING)
+  notes        String?
+
+  items        TransferItem[]
+
+  createdAt    DateTime       @default(now())
+}
+
+model TransferItem {
+  id           String        @id @default(uuid())
+
+  transferId   String
+  transfer     StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+
+  productId    String
+  product      Product       @relation(fields: [productId], references: [id])
+
+  quantity     Int
+}
+
+model ReorderSuggestion {
+  id          String        @id @default(uuid())
+
+  productId   String
+  product     Product       @relation(fields: [productId], references: [id])
+
+  supplierId  String?
+  supplier    Supplier?     @relation(fields: [supplierId], references: [id])
+
+  quantity    Int
+  status      ReorderStatus @default(SUGGESTED)
+
+  createdAt   DateTime      @default(now())
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+
+  tenantId  String
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+
+  action    String
+  entity    String
+  entityId  String?
+  meta      Json?
+
+  createdAt DateTime @default(now())
 }

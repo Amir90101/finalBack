@@ -56,8 +56,13 @@ console.log('[BOOT] user routes loaded');
 const adminRoutes = require('./routes/admin.routes');
 console.log('[BOOT] admin routes loaded');
 
+const salesRoutes = require('./routes/sales.routes');
+
 const app = express();
 console.log('[BOOT] express app initialized');
+
+// Trust one proxy level (Nginx in Docker) so rate-limiter and req.ip work correctly
+app.set('trust proxy', 1);
 
 // ─── Security Middleware ──────────────────────────────────────────────────────
 
@@ -77,6 +82,11 @@ app.use(cors({
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(globalLimiter);
+
+// ─── Static Files ──────────────────────────────────────────────────────────────
+app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+
+app.use('/api/sales', salesRoutes);
 
 // ─── Request Logging ──────────────────────────────────────────────────────────
 

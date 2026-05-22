@@ -14,7 +14,7 @@ router.get('/', async (req, res, next) => {
     const { page = '1', pageSize = '20' } = req.query;
     const where = { tenantId: req.user.tenantId };
     const [items, total] = await prisma.$transaction([
-      prisma.supplier.findMany({ where, include: { supplierProducts: { include: { product: true } } }, skip: (parseInt(page) - 1) * parseInt(pageSize), take: parseInt(pageSize) }),
+      prisma.supplier.findMany({ where, include: { products: { include: { product: true } } }, skip: (parseInt(page) - 1) * parseInt(pageSize), take: parseInt(pageSize) }),
       prisma.supplier.count({ where }),
     ]);
     return paginated(res, items, { page: parseInt(page), pageSize: parseInt(pageSize), total });

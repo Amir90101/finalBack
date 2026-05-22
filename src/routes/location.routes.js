@@ -12,7 +12,9 @@ router.use(authenticate);
 router.get('/', async (req, res, next) => {
   try {
     const { page = '1', pageSize = '20' } = req.query;
+    const { active } = req.query;
     const where = { tenantId: req.user.tenantId };
+    if (active === 'true') where.isActive = true;
     const [items, total] = await prisma.$transaction([
       prisma.location.findMany({ where, skip: (parseInt(page) - 1) * parseInt(pageSize), take: parseInt(pageSize), orderBy: { name: 'asc' } }),
       prisma.location.count({ where }),

@@ -1,102 +1,98 @@
-// src/routes/inventory.routes.js
 const express = require('express');
-const router = express.Router();
-const inv = require('../services/inventory.service');
-const { authenticate, authorize } = require('../middleware/auth');
-const { validate } = require('../middleware/validate');
-const v = require('../validators');
-const { ok, created, paginated, error } = require('../utils/response');
 
-// All inventory routes require authentication
+const prisma = require('../utils/prisma');
+
+const { authenticate, authorize } = require('../middleware/auth');
+
+const {
+  ok,
+  created,
+  paginated,
+  error,
+} = require('../utils/response');
+
+const router = express.Router();
+
+// all inventory routes require auth
 router.use(authenticate);
 
-/**
- * @route  GET /api/inventory
- * @desc   List inventory (filterable by location, product)
- */
+// GET inventory (paginated)
 router.get('/', async (req, res, next) => {
   try {
-    const { locationId, productId, page = '1', pageSize = '20' } = req.query;
-    const { items, total } = await inv.getInventory(req.user.tenantId, {
-      locationId, productId,
-      page: parseInt(page), pageSize: parseInt(pageSize),
-    });
+    const { page = '1', pageSize = '20', locationId, productId } = req.query;
+    const where = {
+      product: { tenantId: req.user.tenantId },
+      ...(locationId && { locationId }),
+      ...(productId && { productId }),
+    };
+    const [items, total] = await prisma.$transaction([
+      prisma.inventory.findMany({
+        where,
+        include: { product: true, location: true },
+        skip: (parseInt(page) - 1) * parseInt(pageSize),
+        take: parseInt(pageSize),
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.inventory.count({ where }),
+    ]);
     return paginated(res, items, { page: parseInt(page), pageSize: parseInt(pageSize), total });
-  } catch (err) { next(err); }
+  } catch (err) {
+    next(err);
+  }
 });
 
-/**
- * @route  POST /api/inventory/adjust
- * @desc   Manually adjust stock (restock, correction)
- */
-router.post('/adjust', authorize('MANAGER'), validate(v.adjustInventorySchema), async (req, res, next) => {
+// CREATE or ADJUST inventory item (upsert — increments quantity if record exists)
+router.post('/', authorize('MANAGER'), async (req, res, next) => {
   try {
-    const result = await inv.adjustInventory(req.user.tenantId, req.body);
-    return ok(res, result);
-  } catch (err) { next(err); }
-});
+    const {
+      productId,
+      locationId,
+      quantity,
+      currentPrice,
+    } = req.body;
 
-/**
- * @route  POST /api/inventory/sale
- * @desc   Record a sale (decrement stock, log sales history)
- */
-router.post('/sale', authorize('STAFF'), validate(v.recordSaleSchema), async (req, res, next) => {
-  try {
-    const result = await inv.recordSale(req.user.tenantId, req.body);
-    return ok(res, result);
-  } catch (err) { next(err); }
-});
+    // Verify product belongs to tenant
+    const product = await prisma.product.findFirst({ where: { id: productId, tenantId: req.user.tenantId } });
+    if (!product) return error(res, 'NOT_FOUND', 'Product not found');
 
-/**
- * @route  POST /api/inventory/reserve
- * @desc   Reserve stock via Redis lock (during checkout)
- */
-router.post('/reserve', async (req, res, next) => {
-  try {
-    const { productId, locationId, quantity, sessionId } = req.body;
-    if (!productId || !locationId || !quantity || !sessionId) {
-      return error(res, 'BAD_REQUEST', 'productId, locationId, quantity, sessionId are required');
-    }
-    const result = await inv.reserveStock(req.user.tenantId, { productId, locationId, quantity, sessionId });
-    return ok(res, result);
-  } catch (err) { next(err); }
-});
+    // Verify location belongs to tenant
+    const location = await prisma.location.findFirst({ where: { id: locationId, tenantId: req.user.tenantId } });
+    if (!location) return error(res, 'NOT_FOUND', 'Location not found');
 
-/**
- * @route  POST /api/inventory/reserve/confirm
- * @desc   Confirm reservation (complete purchase)
- */
-router.post('/reserve/confirm', async (req, res, next) => {
-  try {
-    const { sessionId } = req.body;
-    if (!sessionId) return error(res, 'BAD_REQUEST', 'sessionId required');
-    const result = await inv.confirmReservation(sessionId);
-    return ok(res, result);
-  } catch (err) { next(err); }
-});
+    const inventory = await prisma.inventory.upsert({
+      where: {
+        productId_locationId: {
+          productId,
+          locationId,
+        },
+      },
 
-/**
- * @route  POST /api/inventory/reserve/release
- * @desc   Release reservation (cart abandonment)
- */
-router.post('/reserve/release', async (req, res, next) => {
-  try {
-    const { sessionId } = req.body;
-    if (!sessionId) return error(res, 'BAD_REQUEST', 'sessionId required');
-    await inv.releaseReservation(sessionId);
-    return ok(res, { message: 'Reservation released' });
-  } catch (err) { next(err); }
-});
+      update: {
+        quantity: {
+          increment: quantity,
+        },
+        ...(currentPrice !== undefined && { currentPrice }),
+        lastRestockedAt: quantity > 0 ? new Date() : undefined,
+      },
 
-/**
- * @route  GET /api/inventory/forecast/:productId
- * @desc   Get demand forecast (moving average) for a product
- */
-router.get('/forecast/:productId', async (req, res, next) => {
-  try {
-    const result = await inv.getForecast(req.user.tenantId, req.params.productId);
-    return ok(res, result);
-  } catch (err) { next(err); }
+      create: {
+        product: { connect: { id: productId } },
+        location: { connect: { id: locationId } },
+        quantity,
+        currentPrice: currentPrice ?? 0,
+        lastRestockedAt: new Date(),
+      },
+
+      include: {
+        product: true,
+        location: true,
+      },
+    });
+
+    return created(res, inventory);
+  } catch (err) {
+    next(err);
+  }
 });
 
 module.exports = router;

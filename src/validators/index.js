@@ -10,6 +10,16 @@ exports.registerSchema = z.object({
   password: z.string().min(8).max(128),
   firstName: z.string().min(1).max(50),
   lastName: z.string().min(1).max(50),
+  organizationPassword: z.string().optional(),
+  isUserOnly: z.boolean().optional(),
+});
+
+exports.registerUserSchema = z.object({
+  tenantSlug: z.string().min(2).max(50),
+  email: z.string().email(),
+  password: z.string().min(8).max(128),
+  firstName: z.string().min(1).max(50),
+  lastName: z.string().min(1).max(50),
 });
 
 exports.loginSchema = z.object({
@@ -28,7 +38,7 @@ exports.forgotPasswordSchema = z.object({
 });
 
 exports.resetPasswordSchema = z.object({
-  token: z.string().uuid(),
+  token: z.string().min(20),
   newPassword: z.string().min(8).max(128),
 });
 
@@ -54,6 +64,7 @@ exports.updateProductSchema = exports.createProductSchema.partial();
 exports.createLocationSchema = z.object({
   name: z.string().min(1).max(100),
   address: z.string().optional(),
+  type: z.enum(['WAREHOUSE', 'STORE', 'OUTLET', 'VIRTUAL']).optional(),
 });
 
 // ─── Inventory ────────────────────────────────────────────────────────────────
@@ -103,12 +114,12 @@ exports.inviteUserSchema = z.object({
   email: z.string().email(),
   firstName: z.string().min(1),
   lastName: z.string().min(1),
-  role: z.enum(['MANAGER', 'STAFF']),
+  role: z.enum(['MANAGER', 'USER']),
 });
 
 exports.updateUserSchema = z.object({
   firstName: z.string().min(1).optional(),
   lastName: z.string().min(1).optional(),
-  role: z.enum(['MANAGER', 'STAFF', 'TENANT_ADMIN']).optional(),
+  role: z.enum(['MANAGER', 'USER', 'TENANT_ADMIN']).optional(),
   isActive: z.boolean().optional(),
 });
